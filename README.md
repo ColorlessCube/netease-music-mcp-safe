@@ -720,3 +720,7 @@ Meros 则一度推动了层层严格的写入审计，又因为实际流程过�
 
 本项目采用 [MIT License](LICENSE)。保留了原项目与 safe deployment edition
 贡献者的版权声明。
+
+### Optional ASS Cookie-only session
+
+See [ASS Cookie-only configuration](docs/ASS_COOKIE_SESSION.md). Native QR login remains the default.

@@ -29,11 +29,13 @@ from http import HTTPStatus
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ass_cookie_source import ORIGIN as NETEASE_ORIGIN, AssConfig, AssCookieError, AssCookieSource, RefuseRedirect
 from image_safety import normalize_cover_image, validate_file_reference
 from netease_session import (
     SessionManager,
     cookie_from_login_response,
     create_web_qr_context,
+    extract_csrf,
     merge_cookie_values,
     parse_cookie,
     qr_png,
@@ -50,6 +52,12 @@ logging.basicConfig(
 )
 
 NETEASE_COOKIE = os.environ.get("NETEASE_COOKIE", "").strip()
+ASS_NETEASE_CONFIG_FILE = os.environ.get("ASS_NETEASE_CONFIG_FILE", "").strip()
+ASS_NETEASE_LOCK = threading.RLock()
+ASS_NETEASE_SOURCE: AssCookieSource | None = None
+ASS_NETEASE_RECENT: tuple[str, int, float] | None = None
+ASS_NETEASE_CACHE_SECONDS = 5
+NETEASE_STRICT_OPENER = urllib.request.build_opener(RefuseRedirect())
 ACCESS_TOKEN = os.environ.get("MCP_ACCESS_TOKEN", "").strip()
 HOST = os.environ.get("MCP_HOST", "127.0.0.1").strip()
 PORT = int(os.environ.get("MCP_PORT") or os.environ.get("PORT") or "3456")
@@ -658,7 +666,75 @@ def _session_manager() -> SessionManager:
     return SESSION_MANAGER
 
 
+class NetEaseAssCookieError(NetEaseError):
+    code = "NETEASE_ASS_COOKIE_UNAVAILABLE"
+
+
+def _ass_source() -> AssCookieSource:
+    global ASS_NETEASE_SOURCE
+    if ASS_NETEASE_SOURCE is None:
+        ASS_NETEASE_SOURCE = AssCookieSource(AssConfig.load(ASS_NETEASE_CONFIG_FILE))
+    return ASS_NETEASE_SOURCE
+
+
+def _clear_ass_recent() -> None:
+    global ASS_NETEASE_RECENT
+    with ASS_NETEASE_LOCK:
+        ASS_NETEASE_RECENT = None
+
+
+def _verified_ass_cookie(*, force: bool = False) -> tuple[str, int, bool]:
+    """Return the exact account-verified snapshot; no QR/environment fallback."""
+    global ASS_NETEASE_RECENT
+    with ASS_NETEASE_LOCK:
+        cached = ASS_NETEASE_RECENT
+        if not force and cached is not None and time.monotonic() < cached[2]:
+            return cached[0], cached[1], True
+        ASS_NETEASE_RECENT = None
+        try:
+            source = _ass_source()
+            cookie = source.read()
+            response, _ = _raw_netease_request(
+                NETEASE_ORIGIN + "/api/nuser/account/get", cookie=cookie
+            )
+        except AssCookieError as exc:
+            raise NetEaseAssCookieError(
+                f"NETEASE_ASS_COOKIE_UNAVAILABLE: {exc}. Check the ASS target and browser sync."
+            ) from None
+        except (NetEaseHTTPFailure, NetEaseError, UpstreamOutcomeUnknown):
+            raise NetEaseAssCookieError(
+                "NETEASE_ASS_COOKIE_UNAVAILABLE: NetEase could not verify the configured account."
+            ) from None
+        profile, account = response.get("profile"), response.get("account")
+        candidates = [
+            value[key]
+            for value, key in ((profile, "userId"), (account, "id"))
+            if isinstance(value, dict) and key in value
+        ]
+        uid = source.config.netease_user_id
+        if (
+            _known_auth_failure(response)
+            or _response_code(response) not in (None, 200)
+            or not candidates
+            or any(type(candidate) is not int or candidate != uid for candidate in candidates)
+        ):
+            raise NetEaseAssCookieError(
+                "NETEASE_ASS_COOKIE_UNAVAILABLE: NetEase login or pinned account did not match."
+            )
+        ASS_NETEASE_RECENT = (cookie, uid, time.monotonic() + ASS_NETEASE_CACHE_SECONDS)
+        return cookie, uid, False
+
+
+def _require_native_qr() -> None:
+    if ASS_NETEASE_CONFIG_FILE:
+        raise NetEaseAssCookieError(
+            "NETEASE_ASS_COOKIE_UNAVAILABLE: ASS mode is selected; renew login in the source browser."
+        )
+
+
 def _require_cookie() -> str:
+    if ASS_NETEASE_CONFIG_FILE:
+        return _verified_ass_cookie()[0]
     cookie = _session_manager().get_cookie()
     if not parse_cookie(cookie).get("MUSIC_U"):
         raise NetEaseAuthExpired()
@@ -694,9 +770,16 @@ def _raw_netease_request(
         encoded = urllib.parse.urlencode(data).encode()
     elif isinstance(data, str):
         encoded = data.encode()
+    if ASS_NETEASE_CONFIG_FILE:
+        parsed = urllib.parse.urlsplit(url)
+        if f"{parsed.scheme}://{parsed.netloc}" != NETEASE_ORIGIN or not parsed.path.startswith("/api/"):
+            raise NetEaseAssCookieError("NETEASE_ASS_COOKIE_UNAVAILABLE: Unexpected NetEase request origin.")
+        open_request = NETEASE_STRICT_OPENER.open
+    else:
+        open_request = urllib.request.urlopen
     request = urllib.request.Request(url, data=encoded, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with open_request(request, timeout=10) as response:
             return _decode_netease_payload(response.read(2_000_000)), response.headers
     except urllib.error.HTTPError as exc:
         try:
@@ -742,11 +825,19 @@ def _ambiguous_request_rejection(
 
 
 def _expire_current_session() -> None:
+    if ASS_NETEASE_CONFIG_FILE:
+        _clear_ass_recent()
+        raise NetEaseAssCookieError(
+            "NETEASE_ASS_COOKIE_UNAVAILABLE: The ASS session was rejected. Renew login in the source browser."
+        )
     _session_manager().invalidate()
     raise NetEaseAuthExpired()
 
 
 def verify_netease_session(*, force: bool = False) -> dict[str, Any]:
+    if ASS_NETEASE_CONFIG_FILE:
+        _, uid, cached = _verified_ass_cookie(force=force)
+        return {"authenticated": True, "user_id": uid, "cached": cached}
     manager = _session_manager()
     session = manager.current()
     if session is None:
@@ -843,10 +934,14 @@ def netease_binary_request(url: str, data: bytes, headers: dict[str, str]) -> di
 
 
 def get_csrf() -> str:
+    if ASS_NETEASE_CONFIG_FILE:
+        return extract_csrf(_require_cookie())
     return _session_manager().get_csrf()
 
 
 def get_uid() -> int:
+    if ASS_NETEASE_CONFIG_FILE:
+        return _verified_ass_cookie()[1]
     manager = _session_manager()
     session = manager.current()
     raw_user_id = (session or {}).get("user_id")
@@ -923,6 +1018,19 @@ def _netease_qr_request(
 
 
 def get_netease_login_status() -> str:
+    if ASS_NETEASE_CONFIG_FILE:
+        try:
+            verification = verify_netease_session(force=True)
+        except NetEaseAssCookieError:
+            return _json_text({
+                "source": "ass_cookie_v1", "status": "verification_inconclusive",
+                "authenticated": None, "error_code": NetEaseAssCookieError.code,
+                "next_tool": "get_netease_login_status",
+            })
+        return _json_text({
+            "source": "ass_cookie_v1", "status": "authenticated", "authenticated": True,
+            "verification_cached": verification["cached"], "next_tool": None,
+        })
     manager = _session_manager()
     status = manager.public_status()
     if manager.current() is None:
@@ -1005,6 +1113,7 @@ def _safe_qr_message(response: dict[str, Any], fallback: str) -> str:
 
 
 def start_netease_qr_login() -> str:
+    _require_native_qr()
     manager = _session_manager()
     if not manager.storage_configured:
         raise NetEaseError(
@@ -1097,6 +1206,7 @@ def _check_netease_qr_login(
     secure_captcha: Any = None,
     yd_device_token: Any = None,
 ) -> dict[str, Any]:
+    _require_native_qr()
     if not isinstance(login_id, str) or not 16 <= len(login_id) <= 100:
         raise ValueError("login_id must be the value returned by start_netease_qr_login.")
     secure_captcha_value = _ephemeral_qr_value(
@@ -1451,6 +1561,7 @@ def _qr_login_page(login_id: str) -> str | None:
 
 
 def logout_netease() -> str:
+    _require_native_qr()
     _session_manager().logout()
     return _json_text(
         {
@@ -4140,7 +4251,10 @@ def _execute_direct_write(operation: str, raw_arguments: dict[str, Any]) -> str:
 
 
 def available_tools() -> list[dict[str, Any]]:
-    return READ_TOOLS if READ_ONLY else READ_TOOLS + WRITE_TOOLS
+    tools = READ_TOOLS if READ_ONLY else READ_TOOLS + WRITE_TOOLS
+    if ASS_NETEASE_CONFIG_FILE:
+        return [tool for tool in tools if tool.get("name") not in SESSION_MUTATING_TOOL_NAMES]
+    return tools
 
 
 def call_tool(name: str, arguments: dict[str, Any]) -> str:
@@ -4241,10 +4355,15 @@ def handle_jsonrpc(body: dict[str, Any]) -> dict[str, Any] | None:
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "netease-music-mcp-safe", "version": "5.0.0"},
                 "instructions": (
-                    "NetEase login is managed as a deployment-level persisted session. When an "
-                    "operation reports NETEASE_AUTH_EXPIRED, use start_netease_qr_login and "
-                    "check_netease_qr_login; never ask the user to paste a cookie. "
-                    "Write tools execute in one call after parameter, ownership, and state checks. "
+                    (
+                        "NetEase login is managed by ASS Cookie-only sync. For authentication "
+                        "errors, renew login in the authorized source browser, not in this MCP. "
+                        if ASS_NETEASE_CONFIG_FILE else
+                        "NetEase login is managed as a deployment-level persisted session. When an "
+                        "operation reports NETEASE_AUTH_EXPIRED, use start_netease_qr_login and "
+                        "check_netease_qr_login; never ask the user to paste a cookie. "
+                    )
+                    + "Write tools execute in one call after parameter, ownership, and state checks. "
                     "Use create_curated_playlist when name, description, privacy, and the final "
                     "song order are known; it requires an idempotency_key and verifies the result. "
                     f"UTC timestamps are retained and local display times use the configured IANA "
@@ -4962,6 +5081,11 @@ class ThreadingHTTPServer(http.server.ThreadingHTTPServer):
 
 
 def validate_startup() -> None:
+    if ASS_NETEASE_CONFIG_FILE:
+        try:
+            _ass_source()
+        except AssCookieError:
+            raise SystemExit("Invalid protected ASS_NETEASE_CONFIG_FILE.") from None
     if not ACCESS_TOKEN:
         raise SystemExit("MCP_ACCESS_TOKEN is required. Refusing to start without authentication.")
     if len(ACCESS_TOKEN) < 24:
